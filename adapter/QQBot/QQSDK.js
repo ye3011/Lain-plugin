@@ -342,6 +342,9 @@ export default class QQSDK {
     const wrapped = function (event, payload) {
       payload = payload || {}
       if (!Array.isArray(payload.mentions)) payload.mentions = []
+      // Message.parse 结束时会 delete payload.mentions；先留一份还原到事件上，
+      // 供适配器识别 @ 机器人（GroupUser.is_you / bot 标记）。
+      const mentions = payload.mentions
       const reference = QQSDK.getMessageReference(payload)
       // QQ 群消息的引用信息位于 message_scene.ext 和 msg_elements，旧 SDK
       // 只识别 message_reference，导致引用段与 source 丢失。
@@ -357,6 +360,7 @@ export default class QQSDK {
       }
       const officialRawMessage = typeof payload?.raw_message === 'string' ? payload.raw_message : null
       const result = parser.apply(this, [event, payload])
+      if (result) result.mentions = mentions
 
       if (result && officialMessage?.length) {
         result.message = officialMessage

@@ -42,6 +42,11 @@ export default class adapterQQBot {
     this.config = sdk.config
     /** bot_state 仅 30 QPM；短时间内复用同一群的查询结果。 */
     this.groupBotStateCache = new Map()
+    /** 机器人在各群的 member_openid（@ 机器人识别用），Redis 持久化。 */
+    this.selfGroupOpenids = new Map()
+    /** 全量开启后同一条 @ 消息的 GROUP_AT / GROUP_MESSAGE_CREATE 双投递去重。 */
+    this.groupEventDedup = new Map()
+    this.loadSelfGroupOpenids()
 
     /** 监听事件 */
     if (!start) this.StartBot()
@@ -51,6 +56,7 @@ export default class adapterQQBot {
     /** 群消息 */
     this.sdk.on('message.group', async (data) => {
       if (await this.isDuplicateMessage(data, 'group')) return
+      if (this.isCrossDeliveredGroupEvent(data)) return
       data = await this.message(data, true)
       if (data) {
         await QQBotIdMap.handleQQBotGroupMessage(data, async e => {
@@ -362,6 +368,73 @@ export default class adapterQQBot {
     } catch {
       // Redis 异常时保留内存去重，不影响消息收发。
     }
+    return false
+  }
+
+  /** 机器人在指定群的 member_openid 集合（群 v2 的 @ 机器人的 at 段用它标识）。 */
+  getSelfOpenidsForGroup (groupOpenid) {
+    return this.selfGroupOpenids.get(String(groupOpenid || '').trim())
+  }
+
+  async loadSelfGroupOpenids () {
+    try {
+      const raw = await redis.get(`lain:qqbot:self-openid:${this.id}`)
+      if (!raw) return
+      const data = JSON.parse(raw)
+      for (const [group, openids] of Object.entries(data || {})) {
+        const list = (Array.isArray(openids) ? openids : [openids]).map(id => String(id).trim()).filter(Boolean)
+        if (list.length) this.selfGroupOpenids.set(group, new Set(list))
+      }
+    } catch { }
+  }
+
+  async rememberSelfGroupOpenid (groupOpenid, openid) {
+    const group = String(groupOpenid || '').trim()
+    const id = String(openid || '').trim()
+    if (!group || !id) return
+    const set = this.selfGroupOpenids.get(group) || new Set()
+    if (set.has(id)) return
+    set.add(id)
+    this.selfGroupOpenids.set(group, set)
+    lain.info(this.id, `[QQBot] 已记录机器人在群 ${group.slice(0, 8)}… 的 member_openid`)
+    try {
+      const data = {}
+      for (const [g, ids] of this.selfGroupOpenids) data[g] = [...ids]
+      await redis.set(`lain:qqbot:self-openid:${this.id}`, JSON.stringify(data))
+    } catch { }
+  }
+
+  /**
+   * 开启群全量后，同一条 @机器人消息会以 GROUP_AT 与 GROUP_MESSAGE_CREATE 两路
+   * 事件重复投递（msg_id 不同、间隔可达 10 秒以上），指令会被执行两次。按
+   * “群+作者+剥离 mention 后的正文”做短窗跨类型去重，保留先到的事件；先到的是
+   * 官方剥过前缀的 @ 事件时，同时从被丢弃的全量事件开头 mention 学习机器人在
+   * 本群的 member_openid（@ 事件里拿不到它）。
+   */
+  isCrossDeliveredGroupEvent (data) {
+    const type = data?.qqbot_event_type
+    if (type !== 'GROUP_AT_MESSAGE_CREATE' && type !== 'GROUP_MESSAGE_CREATE') return false
+    const content = String(data?.content || '').replace(/<@!?[^>]+>/g, ' ').trim()
+    const author = String(data?.author?.id || data?.user_id || '').trim()
+    const group = String(data?.group_openid || data?.group_id || '').trim()
+    if (!content || !author || !group) return false
+
+    const key = `${group}:${author}:${content}`
+    const now = Date.now()
+    this.groupEventDedup ??= new Map()
+    for (const [k, v] of this.groupEventDedup) if (now - v.time > 60000) this.groupEventDedup.delete(k)
+
+    const prev = this.groupEventDedup.get(key)
+    if (prev && prev.type !== type) {
+      prev.time = now
+      if (type === 'GROUP_MESSAGE_CREATE') {
+        const mention = String(data?.content || '').match(/^\s*<@!?([^>]+)>/)
+        if (mention) this.rememberSelfGroupOpenid(group, mention[1]).catch(() => { })
+      }
+      lain.debug(this.id, `[QQBot] 忽略群消息另一路重复投递事件: ${type}`)
+      return true
+    }
+    this.groupEventDedup.set(key, { type, time: now })
     return false
   }
 
@@ -1534,16 +1607,40 @@ export default class adapterQQBot {
     const isGroupAllEvent = eventType === 'GROUP_MESSAGE_CREATE'
     e.qqbot_is_group_at = isGroupAtEvent
     e.qqbot_is_group_all = isGroupAllEvent
-    const contentMention = String(e.content || '').match(/^<@!?([^>]+)>/)
+    const contentMention = String(e.content || '').match(/^\s*<@!?([^>]+)>/)
+
+    // 群 v2 的 @ 机器人是 member_openid，与 uin/tiny_id 无法直接比对；SDK 的
+    // removeAt 也可能因 self_id 不一致而剥不掉前缀。此时 at 段会漏进装载器，
+    // 被当成 e.at（指令被喵喵等插件误判为“查询机器人”）。自身 openid 来源：
+    // ① 跨事件去重时学习到的 member_openid（Redis 持久化）；
+    // ② mentions 里的官方 is_you 标记；bot 标记会覆盖群里所有机器人，
+    //    仅当与 content 开头 mention 一致时才认定是本机器人。
+    const selfOpenids = new Set()
+    for (const id of this.getSelfOpenidsForGroup(e.group_openid || e.data?.group_openid) || []) {
+      const clean = cleanId(id)
+      if (clean) selfOpenids.add(clean)
+    }
+    const contentMentionId = contentMention ? cleanId(contentMention[1]) : null
+    for (const member of (Array.isArray(e.mentions) ? e.mentions : [])) {
+      if (!member || typeof member !== 'object') continue
+      const isSelfFlag = member.is_you === true || member.is_you === 'true' || member.is_self === true
+      const isBotFlag = member.bot === true || member.bot === 'true'
+      if (!isSelfFlag && !isBotFlag) continue
+      for (const key of [member.id, member.member_openid, member.user_openid]) {
+        const clean = cleanId(key)
+        if (clean && (isSelfFlag || (contentMentionId && clean === contentMentionId))) selfOpenids.add(clean)
+      }
+    }
 
     const isSelfAt = i => {
       if (i?.type !== 'at') return false
       if (isAtAll(i)) return false
       if (i.is_you || i.is_self) return true
       return [i.qq, i.id, i.user_id, i.tiny_id, i.member_openid, i.user_openid]
-        .some(id => selfIds.has(cleanId(id)))
+        .some(id => selfIds.has(cleanId(id)) || selfOpenids.has(cleanId(id)))
     }
-    e.atme = message.some(isSelfAt) || isGroupAtEvent || !!(contentMention && selfIds.has(cleanId(contentMention[1])))
+    e.atme = message.some(isSelfAt) || isGroupAtEvent ||
+      !!(contentMention && (selfIds.has(cleanId(contentMention[1])) || selfOpenids.has(cleanId(contentMention[1]))))
 
     // QQBot 的 @ 事件本身已表达“调用机器人”。去掉消息数组里的机器人
     // at 段，避免 ICQQ 兼容层把它当作普通目标用户 @；其他用户的 at 保留。
@@ -1554,8 +1651,8 @@ export default class adapterQQBot {
           return !isSelfAt(item)
         })
       }
-      // 官方已去掉 @机器人前缀，mentions 中只包含其他成员。
-      // 不能仅因 GROUP_AT_MESSAGE_CREATE 就删除首个 at（可能是全体成员）。
+      // @ 事件/开头 @ 机器人前缀本身已表达“调用机器人”；mentions 里只保留
+      // 其他成员。不能仅因 GROUP_AT_MESSAGE_CREATE 就删除首个 at（可能是全体成员）。
       e.qqbot_at_normalized = true
     }
     e.atall = e.message.some(isAtAll)
@@ -1746,6 +1843,7 @@ export default class adapterQQBot {
     let normalMsg = []
     let content = ''
     const buttonRows = []
+    let hasImage = false
     const appendMedia = item => { message.push(item); Pieces.push([item]) }
 
     const flushMarkdown = async () => {
@@ -1775,7 +1873,12 @@ export default class adapterQQBot {
           break
         case 'text':
         case 'forward': {
-          if (!String(i.text || '').trim()) break
+          // 云崽 core 处理 { at: true } 时会在 at 段后插入独立的 "\n" 文本段（lib/plugins/loader.js），
+          // 纯空白段不能丢弃，否则 @ 后的换行会失效
+          if (!String(i.text || '').trim()) {
+            appendText(i.text || '')
+            break
+          }
           let text = String(i.text).trim()
           text = text.replace('@everyone', 'everyone')
           const inlineCommands = this.extractMqqapiInlineCommands(text)
@@ -1807,6 +1910,7 @@ export default class adapterQQBot {
           break
         }
         case 'image': {
+          hasImage = true
           const image = await this.getImage(i?.url || i.file, e)
           if (image.animated) {
             await flushMarkdown()
@@ -1864,6 +1968,11 @@ export default class adapterQQBot {
       }
     }
 
+    // 全局附加「设置免艾特」内联命令链接（正文蓝字样式，点击自动填入命令）；带图片或纯按钮/媒体回复时不加；
+    // 含 markdown 表格或代码块的消息也不加：表格/代码块的「复制」工具栏会连这行一起复制，污染复制内容
+    if (!hasImage && content && !/\n\|[^\n]*-{2}/.test(content) && !content.includes('```')) {
+      content += '\n[设置免艾特](mqqapi://aio/inlinecmd?command=权限设置&reply=false&enter=true)'
+    }
     if (content || buttonRows.length) await flushMarkdown()
     normalMsg = message.length ? [message] : []
 
