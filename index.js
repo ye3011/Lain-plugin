@@ -2,9 +2,9 @@ import fs from 'fs'
 import './lib/init.js'
 import './lib/bot.js'
 import './model/config.js'
-import './adapter/adapter.js'
 import './adapter/Bot/bot.js'
 import './adapter/Bot/icqq.js'
+import './adapter/adapter.js'
 
 let ret = []
 let apps = {}
@@ -26,6 +26,17 @@ for (let i in files) {
   // apps[name] = ret[i].value[Object.keys(ret[i].value)[0]]
   for (let clazz of Object.keys(ret[i].value)) {
     apps[clazz] = ret[i].value[clazz]
+  }
+}
+
+if (process.env.LAIN_WEBUI !== '0') {
+  try {
+    const { startWebUI } = await import('./lib/webui/server.js')
+    const { default: loader } = await import('../../lib/plugins/loader.js')
+    const { installed } = await import('./adapter/QQBot/plugins.js')
+    startWebUI(Bot, loader, {installed,connections:Bot.lain.connections})
+  } catch (err) {
+    logger.error('[Lain] WebUI 启动失败', err.code || err.message)
   }
 }
 

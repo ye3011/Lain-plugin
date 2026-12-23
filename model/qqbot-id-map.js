@@ -178,8 +178,8 @@ class QQBotIdMap {
       }
     }
     merge(group, Object.fromEntries(['group_name', 'group_finger_memo', 'group_class_text', 'group_tags',
-      'group_member_num', 'union_group_openid'].filter(key => value[key] !== undefined).map(key => [key, value[key]])))
-    merge(user, {
+      'group_member_num', 'union_group_openid', 'owner_openid', 'owner_union_openid'].filter(key => value[key] !== undefined).map(key => [key, value[key]])))
+    if (!groupKey || user?.groups?.[groupKey]) merge(user, {
       nickname: value.username || undefined,
       username: value.username || undefined,
       avatar: value.avatar || undefined,
@@ -237,14 +237,14 @@ class QQBotIdMap {
     const self_id = String(e.self_id || '')
     if (!self_id) return { user: false, group: false, mentions: true, mapping: { mentions: {} } }
 
-    const userOpenid = this.normalizeOpenid(e.user_openid || e.member_openid || e.user_id, self_id)
+    const userOpenid = this.normalizeOpenid(e.member_openid || e.user_openid || e.user_id, self_id)
     const groupOpenid = this.normalizeOpenid(e.group_openid || e.group_id, self_id)
     const user = this.data.users[self_id]?.[userOpenid]
     const group = this.data.groups[self_id]?.[groupOpenid]
     const userGroup = user?.groups?.[groupOpenid] || {}
     const botQQ = this.getBoundBotQQ(self_id)
     const mapping = {
-      qq: user?.qq || null,
+      qq: user?.groups?.[groupOpenid] ? this.normalizeQQ(user.qq) : null,
       group_qq: group?.group_qq || userGroup.group_qq || null,
       nickname: user?.nickname || '',
       group_name: group?.group_name || '',
@@ -292,6 +292,7 @@ class QQBotIdMap {
 
     const userOpenid = this.normalizeOpenid(rawOpenid, selfId)
     const user = this.data.users[selfId]?.[userOpenid]
+    if (!user?.c2c && Object.keys(user?.groups || {}).length) return null
     const qq = this.normalizeQQ(user?.qq)
     const qqSelfId = this.getBoundBotQQ(selfId) || this.normalizeQQ(user?.qq_self_id)
     if (!qq || !qqSelfId) return null
@@ -384,6 +385,26 @@ class QQBotIdMap {
   }
 
   /** 通知只转换已保存的身份，不进入消息配对队列，也不构造 message 字段。 */
+  static applyPrivateNoticeMapping (e) {
+    const stored = this.getStoredPrivateMapping(e)
+    if (!stored) return false
+    const { selfId, mapping: { qq, qq_self_id: botQQ, qq_adapter: adapter } } = stored
+    e.qqbot_self_id = e.qqbot_appid = selfId
+    e.qqbot_bot = e.bot
+    e.openid_user_id = e.user_id
+    e.user_id = qq
+    e.uin = e.self_id = botQQ
+    if (e.friend) {
+      // Keep the event-bound reply closure, including its official event_id.
+      e.friend.user_id = qq
+    }
+    e.bot = this.withQQBotAdapterMarker(this.ensureQQSelfBotAlias({
+      qq_self_id: botQQ, qqbot_self_id: selfId, qqbot_bot: e.qqbot_bot
+    }), e.qqbot_bot, botQQ)
+    e.adapter = adapter || 'OneBotV11'
+    return true
+  }
+
   static applyQQBotGroupNoticeMapping (e) {
     const selfId = String(e.self_id || '')
     if (!this.isGroupEnabled(selfId, e.group_openid)) return false
@@ -395,8 +416,13 @@ class QQBotIdMap {
     const botQQ = this.getEffectiveQQSelfId(selfId, group)
     const memberOpenid = this.normalizeOpenid(e.member_openid || e.user_id, selfId)
     const operatorOpenid = this.normalizeOpenid(e.operator_openid, selfId)
-    const userQQ = e.qqbot_is_robot_change ? botQQ : this.normalizeQQ(this.data.users[selfId]?.[memberOpenid]?.qq)
-    const operatorQQ = this.normalizeQQ(this.data.users[selfId]?.[operatorOpenid]?.qq)
+    const boundMember = id => {
+      const user = this.data.users[selfId]?.[id]
+      return user?.groups?.[groupOpenid] ? this.normalizeQQ(user.qq) : null
+    }
+    const userQQ = e.qqbot_is_robot_change ? botQQ : boundMember(memberOpenid)
+    const operatorQQ = boundMember(operatorOpenid)
+    if (e.invited_by) e.inviter_id = boundMember(this.normalizeOpenid(e.invited_by, selfId)) || e.inviter_id
     e.qqbot_self_id = selfId
     e.qqbot_appid = selfId
     e.qqbot_bot = e.bot
@@ -408,7 +434,10 @@ class QQBotIdMap {
     if (group.group_name) e.group_name = group.group_name
     if (userQQ) e.user_id = userQQ
     if (operatorQQ) e.operator_id = operatorQQ
-    if (e.member && userQQ) e.member = { ...e.member, group_id: groupQQ, user_id: userQQ }
+    if (e.member) {
+      const ids = { group_id: groupQQ, user_id: e.user_id }
+      e.member = { ...e.member, ...ids, info: { ...e.member.info, ...ids } }
+    }
     if (botQQ) {
       e.self_id = botQQ
       e.uin = botQQ
@@ -480,7 +509,6 @@ class QQBotIdMap {
       return true
     }
 
-    if (this.hasStoredMappingForQQRecord(qq)) return true
 
     this.setPending(qq, pendingQQ, async () => {
       lain.info(qq.selfId, `QQBot转换未匹配到QQBot事件，fallback放行其它适配器消息: 群 ${qq.groupQQ} 用户 ${qq.userQQ} ${qq.raw}`)
@@ -711,6 +739,9 @@ class QQBotIdMap {
     }
     member.info.group_id = member.group_id
     member.info.user_id = member.user_id
+    member.info.card ??= e.sender.card
+    member.card = member.card || member.nickname
+    member.card_or_nickname = member.card
     member.is_admin = member.is_admin ?? (member.role === 'admin' || member.role === 'owner')
     member.is_owner = member.is_owner ?? (member.role === 'owner')
     e.member = member
@@ -736,7 +767,7 @@ class QQBotIdMap {
     e.img = this.getImageUrls(e.message)
 
     if (qq) {
-      e.getAvatarUrl = (size = 0) => e.qqbot_sender?.avatar || e.sender?.avatar || `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${qq}`
+      e.getAvatarUrl = (size = 0) => e.sender?.avatar || e.qqbot_sender?.avatar || `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${qq}`
     }
 
     if (isGroup) {
@@ -750,11 +781,17 @@ class QQBotIdMap {
         if (typeof qqbotGroup?.[method] === 'function') e.group[method] = qqbotGroup[method].bind(qqbotGroup)
       }
       e.group_id = groupQQ
+      e.group.group_id = groupQQ
       e.group_name = e.group_name || e.group?.name || String(groupQQ)
-      // ICQQ 兼容层也提供异步群权限方法。优先复用原生 QQBot 群对象，
-      // 在身份映射路由尚未建立时再直接调用 QQBot 的 bot_state 接口。
+      const officialGroup = Bot?.[qqbotSelfId]?.pickGroup?.(groupOpenid) || e.qqbot_bot?.pickGroup?.(groupOpenid)
+      // 群权限属于机器人，不能借用配对消息发送者或其他协议账号的权限。
+      const role = () => officialGroup?.getInfo ? officialGroup.info.bot_role : e.qqbot_group_state?.member_role
+      Object.defineProperties(e.group, {
+        is_admin: { configurable: true, enumerable: true, get: () => ['admin', 'owner'].includes(role()) },
+        is_owner: { configurable: true, enumerable: true, get: () => role() === 'owner' }
+      })
       const getGroupState = async () => {
-        if (typeof e.group?.getBotState === 'function') return await e.group.getBotState()
+        if (officialGroup?.getBotState) return officialGroup.getBotState()
         const permissionBot = [
           bot,
           e.qqbot_bot,
@@ -763,18 +800,19 @@ class QQBotIdMap {
         if (!permissionBot) throw new Error('QQBot 群权限查询失败：缺少 QQBot Bot 实例')
         return await permissionBot.getGroupBotState(groupOpenid || groupQQ)
       }
-      e.group.is_admin = async () => {
+      e.group.isAdmin = async () => {
         const state = await getGroupState()
         return ['admin', 'owner'].includes(state.member_role)
       }
-      e.group.is_owner = async () => {
+      e.group.isOwner = async () => {
         const state = await getGroupState()
         return state.member_role === 'owner'
       }
-      const officialGroup = Bot?.[qqbotSelfId]?.pickGroup?.(groupOpenid)
+      if (officialGroup?.getBotState) e.group.getBotState = officialGroup.getBotState.bind(officialGroup)
       if (officialGroup?.getInfo) {
+        e.group_name = officialGroup.info.group_name || e.group_name
         const info = () => ({ ...officialGroup.info, group_id: groupQQ })
-        for (const key of ['info', 'name', 'group_name', 'member_count', 'union_group_openid']) {
+        for (const key of ['info', 'name', 'group_name', 'member_count', 'union_group_openid', 'owner_id', 'owner_openid', 'owner_union_openid']) {
           Object.defineProperty(e.group, key, { configurable: true, enumerable: true,
             get: () => key === 'info' ? info() : info()[key === 'name' ? 'group_name' : key] })
         }
@@ -797,15 +835,19 @@ class QQBotIdMap {
         }
         const officialMember = officialGroup.pickMember(qq || e.member_openid || e.user_openid || e.user_id)
         if (e.member && officialMember) {
-          for (const method of ['mute', 'kick', 'setBlacklist', 'getAvatarUrl']) {
+          for (const method of ['mute', 'kick', 'setBlacklist']) {
             if (typeof officialMember[method] === 'function') e.member[method] = officialMember[method].bind(officialMember)
           }
+          e.member.getAvatarUrl = size => e.member.info.avatar || officialMember.getAvatarUrl?.(size) || e.getAvatarUrl?.(size)
           for (const method of ['renew', 'getInfo']) {
             if (typeof officialMember[method] !== 'function') continue
             e.member[method] = async () => {
               const info = { ...await officialMember[method](), group_id: groupQQ, user_id: qq || e.member.user_id }
               e.member.info = info
               for (const key of ['nickname', 'card', 'avatar', 'union_openid', 'role']) e.member[key] = info[key]
+              e.member.card = info.card || info.nickname
+              e.member.card_or_nickname = e.member.card
+              Object.assign(e.sender, { nickname: info.nickname, card: info.card, avatar: info.avatar, role: info.role })
               e.member.is_owner = info.role === 'owner'
               e.member.is_admin = ['owner', 'admin'].includes(info.role)
               return info
@@ -917,7 +959,10 @@ class QQBotIdMap {
         raw: bot?.adapter || qqbotBot?.adapter
       }
       wrapper.qqbot_bot = qqbotBot || bot?.qqbot_bot || null
-      for (const method of ['sendGroupCard', 'sendPrivateCard', 'replyGroupPrivate', 'getGroupInfo', 'getUserInfo', 'getFriendInfo', 'getStrangerInfo', 'pickMember', 'getGroupMemberList', 'getGroupMemberInfo', 'setGroupKick',
+      for (const method of ['getGroupBotState', 'getGroupMuteStatus', 'setGroupMemberMute', 'setGroupMemberMutes',
+        'setGroupAddRequest', 'getGroupJoinRequests', 'approveGroupJoinRequest', 'replyGroupMsg',
+        'getMenu', 'setMenu', 'getPanels', 'getPanel', 'createPanel', 'updatePanel', 'deletePanel',
+        'updatePanelTargets', 'generateUrlLink', 'getGroupAnnouncements', 'sendGroupCard', 'sendPrivateCard', 'replyGroupPrivate', 'getGroupInfo', 'getUserInfo', 'getFriendInfo', 'getStrangerInfo', 'pickMember', 'getGroupMemberList', 'getGroupMemberInfo', 'setGroupKick',
         'getGroupMemberPage', 'removeGroupMembers', 'getGroupBlacklist', 'getGroupBlacklistPage', 'setGroupMemberBlacklist']) {
         if (typeof qqbotBot?.[method] === 'function') wrapper[method] = qqbotBot[method].bind(qqbotBot)
       }
@@ -1022,14 +1067,17 @@ class QQBotIdMap {
         configurable: true
       })
 
-      bot.pickGroup = groupId => {
+      bot.pickGroup = (groupId, ...args) => {
         const route = bot.__qqbotIdMapRoutes?.groups?.get(this.normalizeQQ(groupId))
         if (route) {
           const targetBot = Bot?.[route.qqbotSelfId]
           const targetGroup = targetBot?.pickGroup?.(route.groupOpenid)
-          if (targetGroup) return targetGroup
+          if (targetGroup) {
+            targetGroup.group_id = this.normalizeQQ(groupId)
+            return targetGroup
+          }
         }
-        return originalPickGroup ? originalPickGroup(groupId) : {}
+        return originalPickGroup ? originalPickGroup(groupId, ...args) : {}
       }
       const originalPickMember = typeof bot.pickMember === 'function' ? bot.pickMember.bind(bot) : null
       bot.pickMember = (groupId, userId, ...args) => {
@@ -1098,11 +1146,14 @@ class QQBotIdMap {
 
   static bindMentionMappings (qqbot, qq) {
     const ret = {}
-    const count = Math.min(qqbot.ats.length, qq.ats.length)
+    const count = qqbot.ats.length
+    if (count !== qq.ats.length) return ret
     for (let index = 0; index < count; index++) {
       const userOpenid = this.normalizeOpenid(qqbot.ats[index]?.id, qqbot.selfId)
       const userQQ = this.normalizeQQ(qq.ats[index]?.id)
-      if (!userOpenid || !userQQ) continue
+      if (!userOpenid || !userQQ || userQQ === this.normalizeQQ(qq.selfId)) continue
+      const known = this.data.users[qqbot.selfId]?.[userOpenid]?.qq
+      if (known && this.normalizeQQ(known) !== userQQ) continue
 
       const mapping = this.bind({
         self_id: qqbot.selfId,
@@ -1150,17 +1201,9 @@ class QQBotIdMap {
       if (raw) e.raw_message = raw
     }
 
-    // ⭐ 新增：清理 @数字ID 结构
-    const cleanText = (text) => {
-      if (!text) return text
-      return text.replace(/@\d+/g, '') // 去掉 @3889011960 这种
-    }
-
-    const finalMsg = cleanText(e.raw_message)
-
-    // 关键：写入 msg 时用清理后的文本
-    if (Object.getOwnPropertyDescriptor(e, 'msg')?.set) {
-      e.msg = finalMsg
+    // 命令只来自正文段，保留正文中的数字、邮箱及字面 @，不拼入群名片。
+    if (Object.getOwnPropertyDescriptor(e, 'msg')?.set && this.hasAtSegment(e.message)) {
+      e.msg = this.buildMsgTextFromSegments(e.message)
     }
   }
 
@@ -1176,7 +1219,7 @@ class QQBotIdMap {
       if (raw) {
         e.raw_message = raw
         e.log_message = raw
-        if (Object.getOwnPropertyDescriptor(e, 'msg')?.set) e.msg = this.buildMsgTextFromSegments(e.message) || raw
+        if (Object.getOwnPropertyDescriptor(e, 'msg')?.set) e.msg = this.buildMsgTextFromSegments(e.message)
       }
     } else {
       e.raw_message = String(e.raw_message || e.msg || '').trim()
@@ -1532,12 +1575,17 @@ class QQBotIdMap {
 
     try {
       if (groupQQ) {
+        const profile = e.qqbot_bot?.pickGroup?.(openidGroupId)?.info
         const group = {
           ...(Bot.gl?.get(groupQQ) || {}),
           ...e.group?.info,
           group_id: groupQQ,
           uin: self_id,
           qqbot_group_id: openidGroupId
+        }
+        for (const key of ['admin_flag', 'owner_id', 'bot_role']) {
+          const descriptor = profile && Object.getOwnPropertyDescriptor(profile, key)
+          if (descriptor?.get) Object.defineProperty(group, key, descriptor)
         }
         Bot.gl?.set(groupQQ, group)
         Bot[self_id].gl?.set(groupQQ, group)
@@ -1570,7 +1618,9 @@ class QQBotIdMap {
   }
 
   static createRecord (e, source, emit) {
-    const selfId = String(e.self_id || e.bot?.uin || '')
+    const selfId = String((source === 'qqbot' && e.qqbot_self_id) || e.self_id || e.bot?.uin || '')
+    const mapping = source === 'qqbot' && e.group_openid
+      ? this.getStoredMapping({ ...e, self_id: selfId }).mapping : {}
     return {
       key: `${source}:${Date.now()}:${Math.random()}`,
       source,
@@ -1581,9 +1631,10 @@ class QQBotIdMap {
       nickname: this.getNickname(e),
       groupName: e.group_name || e.data?.group_name || '',
       time: this.normalizeRecordTime(e.time || e.timestamp || e.data?.timestamp),
-      userQQ: this.normalizeQQ(e.user_id),
-      groupQQ: this.normalizeQQ(e.group_id),
-      userOpenid: e.user_openid || e.member_openid || e.sender?.user_openid || e.sender?.member_openid || e.user_id,
+      qqSelfId: this.normalizeQQ(mapping.qq_self_id),
+      userQQ: this.normalizeQQ(mapping.qq || e.user_id),
+      groupQQ: this.normalizeQQ(mapping.group_qq || e.group_id),
+      userOpenid: e.member_openid || e.user_openid || e.sender?.user_openid || e.sender?.member_openid || e.user_id,
       groupOpenid: e.group_openid || e.sender?.group_openid || e.group_id,
       ats: this.getAtList(e, source),
       timer: null
@@ -1598,16 +1649,23 @@ class QQBotIdMap {
   }
 
   static findMatchedRecord (record, records) {
+    let match
     for (const candidate of records.values()) {
-      if (this.isSameMessage(record, candidate)) return candidate
+      if (!this.isSameMessage(record, candidate)) continue
+      if (match && (match.selfId !== candidate.selfId || match.groupOpenid !== candidate.groupOpenid ||
+        match.userOpenid !== candidate.userOpenid)) return null
+      match ||= candidate
     }
-    return null
+    return match || null
   }
 
   static isSameMessage (a, b) {
     if (!a.raw || !b.raw || a.raw !== b.raw) return false
-    if (a.time && b.time && Math.abs(a.time - b.time) > TIME_TOLERANCE) return false
-    if (a.nickname && b.nickname && a.nickname !== b.nickname) return false
+    if (!a.time || !b.time || Math.abs(a.time - b.time) > TIME_TOLERANCE) return false
+    const [bot, qq] = a.source === 'qqbot' ? [a, b] : [b, a]
+    if (bot.qqSelfId && bot.qqSelfId !== this.normalizeQQ(qq.selfId)) return false
+    if (a.userQQ && b.userQQ && a.userQQ !== b.userQQ) return false
+    if (!bot.userQQ && a.nickname && b.nickname && a.nickname !== b.nickname) return false
     if (a.groupQQ && b.groupQQ && a.groupQQ !== b.groupQQ) return false
     return true
   }
@@ -1631,7 +1689,7 @@ class QQBotIdMap {
   }
 
   static rememberQQBotEmit (record) {
-    const key = `${record.raw}:${record.time}:${record.nickname}:${record.groupQQ || ''}:${record.userQQ || ''}`
+    const key = `${record.selfId}:${record.raw}:${record.time}:${record.nickname}:${record.groupQQ || ''}:${record.userQQ || ''}`
     record.key = key
     recentQQBot.set(key, record)
     setTimeout(() => recentQQBot.delete(key), WAIT_MS * 3)
@@ -1646,30 +1704,7 @@ class QQBotIdMap {
 
   static isStoredMappedPair (qqbot, qq) {
     if (!qqbot?.userQQ || !qqbot?.groupQQ || !qq?.userQQ || !qq?.groupQQ) return false
-    return qqbot.userQQ === qq.userQQ && qqbot.groupQQ === qq.groupQQ
-  }
-
-  static hasStoredMappingForQQRecord (record) {
-    this.load()
-    if (!record?.userQQ || !record?.groupQQ) return false
-
-    const groups = this.findGroupsByQQAny(record.groupQQ).filter(group => {
-      return this.isGroupEnabled(group.self_id, group.group_openid)
-    })
-    if (!groups.length) return false
-
-    return groups.some(group => {
-      const user = this.findUserByQQ(group.self_id, record.userQQ, {
-        groupOpenid: group.group_openid,
-        groupQQ: record.groupQQ
-      })
-      if (!user?.groups?.[group.group_openid]) return false
-
-      // At-target mappings are partial: a converted sender may mention an
-      // unmapped user, and that must not let the corresponding QQ event through
-      // as a duplicate.
-      return true
-    })
+    return qqbot.userQQ === qq.userQQ && qqbot.groupQQ === qq.groupQQ && this.isSameMessage(qqbot, qq)
   }
 
   static findGroupByQQ (self_id, group_qq) {
@@ -1711,11 +1746,10 @@ class QQBotIdMap {
       return users.find(user => user.c2c) ||
         users.find(user => !Object.keys(user.groups || {}).length) || null
     }
-    if (currentGroupOpenid) {
-      const user = users.find(user => user.groups?.[currentGroupOpenid])
-      if (user) return user
+    if (currentGroupOpenid || groupQQ) {
+      return users.find(user => user.groups?.[currentGroupOpenid]) || null
     }
-    return users[0] || null
+    return users.length === 1 ? users[0] : null
   }
 
   static getEventGroupOpenid (e, self_id) {
@@ -1804,6 +1838,8 @@ class QQBotIdMap {
     for (const item of message) {
       if (item?.type === 'at') {
         const id = item.member_openid || item.user_openid || item.qq || item.id || item.user_id || item.data?.member_openid || item.data?.user_openid || item.data?.qq || item.data?.id || item.data?.user_id
+        // QQBot 入口已过滤自己。配对的原生 QQ 消息也要过滤自己，否则后续 @ 会错位绑定。
+        if (source === 'qq' && String(id) === String(e.self_id || e.bot?.uin)) continue
         if (id != null) ret.push({ id: String(id), text: String(item.text || item.data?.text || '') })
         continue
       }
@@ -1816,7 +1852,7 @@ class QQBotIdMap {
       }
     }
 
-    if (source === 'qqbot' && !ret.length) {
+    if (source === 'qqbot' && !ret.length && !e.qqbot_at_normalized) {
       const text = String(e.data?.content || e.raw_message || e.msg || '')
       for (const match of text.matchAll(/<@!?([^>]+)>/g)) {
         ret.push({ id: match[1], text: '' })

@@ -1,8 +1,15 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import Cfg from "../../lib/config/config.js"
 import common from "../../lib/common/common.js"
 import QQBotIdMap from "../../model/qqbot-id-map.js"
 import { WebSocket } from "ws"
 import fs from "node:fs"
+
+function withQuote (msg, source) {
+  const id = source?.message_id ?? source?.seq
+  return id == null ? msg : [{ type: "reply", id }, ...[msg].flat()]
+}
 
 export default class MilkyAdapter {
   id = "Milky"
@@ -45,10 +52,18 @@ export default class MilkyAdapter {
         const wsUrl = cleanHost.includes(":")
           ? `${wsProtocol}://${cleanHost}${prefix}/event${this.config.access_token ? `?access_token=${this.config.access_token}` : ""}`
           : `${wsProtocol}://${cleanHost}:${port}${prefix}/event${this.config.access_token ? `?access_token=${this.config.access_token}` : ""}`
-        setTimeout(() => this.connectWs(apiBaseUrl, wsUrl), 12000)
+        this.connectWs(apiBaseUrl, wsUrl)
       } else if (connection === "webhook") {
-        setTimeout(() => this.setupWebhook(apiBaseUrl), 12000)
+        this.setupWebhook(apiBaseUrl)
       }
+    }
+
+    stop() {
+      this.stopped = true
+      clearTimeout(this.retry)
+      clearInterval(this.heartbeat)
+      this.ws?.close()
+      if (this.route) this.route.active = null
     }
 
     connectWs(apiBaseUrl, wsUrl) {
@@ -56,41 +71,45 @@ export default class MilkyAdapter {
       const reconnectInterval = (this.config.ws?.reconnect_interval || 10) * 1000
 
       const connect = () => {
-        const ws = new WebSocket(wsUrl)
+        if (this.stopped) return
+        const ws = this.ws = new WebSocket(wsUrl)
         let heartbeat = null
 
         ws.on("open", () => {
-          Bot.makeLog("debug", `WebSocket 已连接: ${wsUrl}`, "Milky")
+          if (this.stopped) return
+          logMilky("debug", "WebSocket 已连接", "Milky")
           this.onConnect(ws, apiBaseUrl)
 
-          heartbeat = setInterval(() => {
+          heartbeat = this.heartbeat = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
               try {
                 ws.ping()
               } catch (err) {
-                Bot.makeLog("error", `WebSocket 心跳失败: ${err.message}`, "Milky")
+                logMilky("error", `WebSocket 心跳失败: ${err.message}`, "Milky")
               }
             }
           }, heartbeatInterval)
         })
 
         ws.on("message", data => {
+          if (this.stopped) return
           try {
             const payload = JSON.parse(data)
             this.handleEvent(payload, ws, apiBaseUrl)
           } catch (err) {
-            Bot.makeLog("error", `WebSocket 消息解析失败: ${err.message}`, "Milky")
+            logMilky("error", `WebSocket 消息解析失败: ${err.message}`, "Milky")
           }
         })
 
         ws.on("close", () => {
           if (heartbeat) clearInterval(heartbeat)
-          Bot.makeLog("warn", `WebSocket 已断开，${reconnectInterval / 1000}秒后重连...`, "Milky")
-          setTimeout(connect, reconnectInterval)
+          if (this.stopped) return
+          logMilky("warn", `WebSocket 已断开，${reconnectInterval / 1000}秒后重连...`, "Milky")
+          this.retry = setTimeout(connect, reconnectInterval)
         })
 
         ws.on("error", err => {
-          Bot.makeLog("error", `WebSocket 错误: ${err.message}`, "Milky")
+          logMilky("error", `WebSocket 错误: ${err.message}`, "Milky")
         })
       }
 
@@ -100,27 +119,33 @@ export default class MilkyAdapter {
     setupWebhook(apiBaseUrl) {
       const path = this.config.webhook?.path || "/milky"
 
-      Bot.express.post(path, (req, res) => {
+      const routes = Bot.express.lainMilkyRoutes ??= new Map()
+      const route = this.route = routes.get(path) || {}
+      route.active = body => this.handleEvent(body, null, apiBaseUrl)
+      if (!routes.has(path)) Bot.express.post(path, (req, res) => {
+        if (!route.active) return res.sendStatus(404)
         try {
-          this.handleEvent(req.body, null, apiBaseUrl)
+          route.active(req.body)
           res.sendStatus(200)
         } catch (err) {
-          Bot.makeLog("error", `Webhook 处理失败: ${err.message}`, "Milky")
+          logMilky("error", `Webhook 处理失败: ${err.message}`, "Milky")
           res.sendStatus(500)
         }
       })
 
-      Bot.makeLog("mark", `Webhook 已设置在路径: ${path}`, "Milky")
+      routes.set(path, route)
+      logMilky("mark", `Webhook 已设置在路径: ${path}`, "Milky")
       this.onConnect(null, apiBaseUrl)
     }
 
     async onConnect(ws, apiBaseUrl) {
-      Bot.makeLog("debug", "正在初始化 Bot 信息...", "Milky")
+      logMilky("debug", "正在初始化 Bot 信息...", "Milky")
 
       try {
         const loginInfo = await this.callApi(apiBaseUrl, this.config.access_token, "get_login_info")
+        if (this.stopped) return
         if (loginInfo.retcode !== 0 || !loginInfo.data) {
-          Bot.makeLog(
+          logMilky(
             "error",
             `获取登录信息失败: ${loginInfo.error || loginInfo.wording || "unknown error"}`,
             "Milky",
@@ -131,6 +156,7 @@ export default class MilkyAdapter {
         const self_id = String(loginInfo.data.uin || loginInfo.data.user_id)
         const exists = Boolean(Bot[self_id])
 
+        if (exists && Bot[self_id].adapter !== "Milky") throw new Error(`账号 ${self_id} 已由其他协议使用`)
         if (exists) {
           Bot[self_id].ws = ws
           Bot[self_id].sendApi = (action, params) =>
@@ -173,21 +199,22 @@ export default class MilkyAdapter {
             configurable: true,
           })
 
-          if (!Bot.uin.includes(self_id)) Bot.uin.push(self_id)
+          if (Array.isArray(Bot.uin) && !Bot.uin.includes(self_id)) Bot.uin.push(self_id)
           if (!Bot.adapter.includes(self_id)) Bot.adapter.push(self_id)
         }
 
-        this.attachBotMethods(self_id, apiBaseUrl, this.config.access_token)
-
+        this.selfId = self_id
         if (!exists) {
+          this.attachBotMethods(self_id, apiBaseUrl, this.config.access_token)
+          installClient(Bot[self_id])
           Bot[self_id].getFriendMap()
           Bot[self_id].getGroupMap()
         }
 
         this.syncImplInfo(self_id, exists ? "reconnect" : "connect")
-        Bot.em(`connect.${self_id}`, { self_id, bot: Bot[self_id] })
+        await emitEvent(`connect.${self_id}`, { self_id, bot: Bot[self_id] })
       } catch (err) {
-        Bot.makeLog("error", `v${this.version} 初始化失败: ${err.stack || err.message}`, "Milky")
+        logMilky("error", `v${this.version} 初始化失败: ${err.stack || err.message}`, "Milky")
       }
     }
 
@@ -207,6 +234,7 @@ export default class MilkyAdapter {
         send_group_forward_msg: (group_id, msg) => this.sendGroupForwardMsg(ctx({ group_id }), msg),
         sendGroupForwardMsg: (group_id, msg) => this.sendGroupForwardMsg(ctx({ group_id }), msg),
 
+        makeForwardMsg: messages => ({ type: "node", data: messages }),
         pickFriend: user_id => this.pickFriend(ctx({}), user_id),
         pickGroup: group_id => this.pickGroup(ctx({}), group_id),
         pickMember: (group_id, user_id) => this.pickMember(ctx({}), group_id, user_id),
@@ -341,13 +369,13 @@ export default class MilkyAdapter {
           delete Bot[self_id].apk
 
           if (type === "connect") {
-            Bot.makeLog(
+            logMilky(
               "mark",
               `MilkyAdapter v${this.version} [${name} v${version}] ${Bot[self_id].nickname}(${self_id}) 已连接`,
               self_id,
             )
           } else {
-            Bot.makeLog(
+            logMilky(
               "mark",
               `MilkyAdapter v${this.version} [${name} v${version}] ${Bot[self_id].nickname}(${self_id}) 已重连`,
               self_id,
@@ -358,13 +386,13 @@ export default class MilkyAdapter {
       } catch {}
 
       if (type === "connect") {
-        Bot.makeLog(
+        logMilky(
           "mark",
           `MilkyAdapter v${this.version} ${Bot[self_id].nickname}(${self_id}) 已连接`,
           self_id,
         )
       } else {
-        Bot.makeLog(
+        logMilky(
           "mark",
           `MilkyAdapter v${this.version} ${Bot[self_id].nickname}(${self_id}) 已重连`,
           self_id,
@@ -447,25 +475,30 @@ export default class MilkyAdapter {
       const { logSuccess = null, logFail = null, logUin = data?.self_id, silent = false } = options
 
       if (logSuccess) {
-        Bot.makeLog("info", logSuccess, logUin, true)
+        logMilky("info", logSuccess, logUin, true)
       }
 
       const ret = await data.bot.sendApi(action, params)
 
       if (ret.retcode !== 0 && !silent) {
-        Bot.makeLog("error", logFail || `${action} 调用失败: ${JSON.stringify(ret)}`, data.self_id)
+        logMilky("error", logFail || `${action} 调用失败: ${JSON.stringify(ret)}`, data.self_id)
       }
 
+      if (ret.retcode === 0 && ret.data?.message_seq != null && action.startsWith("send_")) {
+        ret.message_id = String(ret.data.message_seq)
+        ret.seq = ret.data.message_seq
+        ret.time = ret.data.time ?? Math.floor(Date.now() / 1000)
+      }
       return ret
     }
 
     handleEvent(data, ws, apiBaseUrl) {
       if (!data?.event_type) {
-        Bot.makeLog("debug", `收到未知数据: ${JSON.stringify(data)}`, "Milky")
+        logMilky("debug", `收到未知数据: ${JSON.stringify(data)}`, "Milky")
         return
       }
 
-      Bot.makeLog("debug", `收到事件: ${data.event_type}`, "Milky")
+      logMilky("debug", `收到事件: ${data.event_type}`, "Milky")
 
       const event = {
         ...(data.data || {}),
@@ -473,17 +506,17 @@ export default class MilkyAdapter {
         raw: data,
       }
 
-      event.self_id = String(data.self_id || Bot.uin[0])
+      event.self_id = String(data.self_id || this.selfId || (Array.isArray(Bot.uin) ? Bot.uin[0] : Bot.uin))
       event.bot = Bot[event.self_id]
 
       if (!event.bot) {
-        Bot.makeLog("warn", `收到事件但 Bot 尚未初始化: ${event.self_id}`, "Milky")
+        logMilky("warn", `收到事件但 Bot 尚未初始化: ${event.self_id}`, "Milky")
         return
       }
 
       switch (data.event_type) {
         case "message_receive":
-          this.makeMessage(event).catch(err => Bot.makeLog("error", `Milky消息处理失败: ${err.stack || err.message}`, "Milky"))
+          this.makeMessage(event).catch(err => logMilky("error", `Milky消息处理失败: ${err.stack || err.message}`, "Milky"))
           break
 
         case "message_recall":
@@ -498,14 +531,14 @@ export default class MilkyAdapter {
         case "group_whole_mute":
         case "group_essence_message_change":
         case "friend_file_upload":
-          this.makeNotice(event)
+          this.makeNotice(event).catch(err => logMilky("error", err.message, event.self_id))
           break
 
         case "friend_request":
         case "group_join_request":
         case "group_invited_join_request":
         case "group_invitation":
-          this.makeRequest(event)
+          this.makeRequest(event).catch(err => logMilky("error", err.message, event.self_id))
           break
       }
     }
@@ -549,23 +582,23 @@ export default class MilkyAdapter {
       const logMsg = data.raw_message.replace(/base64:\/\/([^"]+)/g, "base64://...")
       if (data.message_type === "group") {
         const logUin = `${data.self_id} <= ${data.group_id}, ${data.user_id}`
-        Bot.makeLog(
+        logMilky(
           "info",
           `群消息：[${group_name || data.group_id}, ${user_name || data.user_id}] ${logMsg}`,
           logUin,
         )
       } else {
         const logUin = `${data.self_id} <= ${data.user_id}`
-        Bot.makeLog("info", `好友消息：[${user_name || data.user_id}] ${logMsg}`, logUin)
+        logMilky("info", `好友消息：[${user_name || data.user_id}] ${logMsg}`, logUin)
       }
 
-      const emit = async event => Bot.em(`${event.post_type}.${event.message_type}.normal`, event)
+      const emit = async event => emitEvent("message", event)
       if (await QQBotIdMap.handleQQGroupMessage(data, emit)) return
       if (await QQBotIdMap.handleQQPrivateMessage(data, emit)) return
-      Bot.em(`${data.post_type}.${data.message_type}.normal`, data)
+      await emitEvent("message", data)
     }
 
-    makeNotice(data) {
+    async makeNotice(data) {
       data.post_type = "notice"
 
       switch (data.event_type) {
@@ -576,14 +609,14 @@ export default class MilkyAdapter {
           data.user_id = String(data.sender_id)
           data.message_id = String(data.message_seq)
           if (data.message_scene === "group") {
-            Bot.makeLog(
+            logMilky(
               "info",
               `群消息撤回：${data.operator_id} => ${data.user_id} ${data.message_id}`,
               `${data.self_id} <= ${data.group_id}`,
               true,
             )
           } else {
-            Bot.makeLog(
+            logMilky(
               "info",
               `好友消息撤回：${data.message_id}`,
               `${data.self_id} <= ${data.user_id}`,
@@ -598,7 +631,7 @@ export default class MilkyAdapter {
           data.user_id = String(data.user_id)
           data.operator_id = data.is_self_send ? data.self_id : data.user_id
           data.target_id = data.is_self_receive ? data.self_id : data.user_id
-          Bot.makeLog(
+          logMilky(
             "info",
             `好友戳一戳：[${data.operator_id} => ${data.target_id}]`,
             data.self_id,
@@ -612,7 +645,7 @@ export default class MilkyAdapter {
           data.operator_id = String(data.sender_id)
           data.target_id = String(data.receiver_id)
           data.user_id = data.operator_id
-          Bot.makeLog(
+          logMilky(
             "info",
             `群戳一戳：[${data.group_id}: ${data.operator_id} => ${data.target_id}]`,
             data.self_id,
@@ -624,7 +657,7 @@ export default class MilkyAdapter {
           data.sub_type = data.is_set ? "set" : "unset"
           data.group_id = String(data.group_id)
           data.user_id = String(data.user_id)
-          Bot.makeLog(
+          logMilky(
             "info",
             `群管理员变更：${data.user_id} ${data.sub_type}`,
             `${data.self_id} <= ${data.group_id}`,
@@ -638,7 +671,7 @@ export default class MilkyAdapter {
           data.group_id = String(data.group_id)
           data.user_id = String(data.user_id)
           data.operator_id = String(data.operator_id || data.invitor_id)
-          Bot.makeLog(
+          logMilky(
             "info",
             `群成员增加：${data.operator_id} => ${data.user_id} ${data.sub_type}`,
             `${data.self_id} <= ${data.group_id}`,
@@ -656,7 +689,7 @@ export default class MilkyAdapter {
           data.group_id = String(data.group_id)
           data.user_id = String(data.user_id)
           data.operator_id = String(data.operator_id || data.user_id)
-          Bot.makeLog(
+          logMilky(
             "info",
             `群成员减少：${data.operator_id} => ${data.user_id} ${data.sub_type}`,
             `${data.self_id} <= ${data.group_id}`,
@@ -671,7 +704,7 @@ export default class MilkyAdapter {
           data.user_id = String(data.user_id)
           data.operator_id = String(data.operator_id)
           data.duration = data.duration || 0
-          Bot.makeLog(
+          logMilky(
             "info",
             `群禁言：${data.operator_id} => ${data.user_id} ${data.sub_type} ${data.duration}秒`,
             `${data.self_id} <= ${data.group_id}`,
@@ -685,7 +718,7 @@ export default class MilkyAdapter {
           data.group_id = String(data.group_id)
           data.user_id = "0"
           data.operator_id = String(data.operator_id)
-          Bot.makeLog(
+          logMilky(
             "info",
             `全员禁言：${data.operator_id} ${data.sub_type}`,
             `${data.self_id} <= ${data.group_id}`,
@@ -699,7 +732,7 @@ export default class MilkyAdapter {
           data.user_id = String(data.user_id)
           data.message_id = String(data.message_seq)
           data.likes = [{ emoji_id: String(data.face_id), count: data.is_add ? 1 : 0 }]
-          Bot.makeLog(
+          logMilky(
             "info",
             [`群消息回应：${data.message_id}`, data.likes],
             `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
@@ -711,7 +744,7 @@ export default class MilkyAdapter {
           data.notice_type = "group_card"
           data.group_id = String(data.group_id)
           data.user_id = String(data.operator_id)
-          Bot.makeLog(
+          logMilky(
             "info",
             `群名变更：${data.old_name} => ${data.new_name}`,
             `${data.self_id} <= ${data.group_id}`,
@@ -725,7 +758,7 @@ export default class MilkyAdapter {
           data.group_id = String(data.group_id)
           data.operator_id = String(data.operator_id)
           data.message_id = String(data.message_seq)
-          Bot.makeLog(
+          logMilky(
             "info",
             `群精华消息：${data.operator_id} ${data.sub_type} ${data.message_id}`,
             `${data.self_id} <= ${data.group_id}`,
@@ -741,7 +774,7 @@ export default class MilkyAdapter {
             size: data.file_size,
             url: data.file_id,
           }
-          Bot.makeLog(
+          logMilky(
             "info",
             `好友文件上传：${data.file_name}`,
             `${data.self_id} <= ${data.user_id}`,
@@ -754,17 +787,19 @@ export default class MilkyAdapter {
           break
       }
 
-      if (data.notice_type !== "notify") {
+      if (data.notice_type === "notify") {
+        data.notice_type = data.group_id == null ? "friend" : "group"
+      } else {
         let notice = data.notice_type.split("_")
         data.notice_type = notice.shift()
         notice = notice.join("_")
         if (notice) data.sub_type = notice
       }
 
-      Bot.em(`${data.post_type}.${data.notice_type}.${data.sub_type || ""}`, data)
+      return emitEvent("notice", data)
     }
 
-    makeRequest(data) {
+    async makeRequest(data) {
       data.post_type = "request"
 
       if (data.event_type === "friend_request") {
@@ -773,7 +808,7 @@ export default class MilkyAdapter {
         data.user_id = String(data.initiator_id)
         data.comment = data.comment
         data.flag = data.initiator_uid
-        Bot.makeLog(
+        logMilky(
           "info",
           `加好友请求：${data.comment}(${data.flag})`,
           `${data.self_id} <= ${data.user_id}`,
@@ -789,7 +824,7 @@ export default class MilkyAdapter {
         data.group_id = String(data.group_id)
         data.user_id = String(data.initiator_id)
         data.flag = String(data.invitation_seq)
-        Bot.makeLog(
+        logMilky(
           "info",
           `入群邀请：${data.group_id} 来自 ${data.user_id} (${data.flag})`,
           `${data.self_id} <= ${data.group_id}`,
@@ -806,7 +841,7 @@ export default class MilkyAdapter {
         data.user_id = String(data.initiator_id)
         data.comment = data.comment
         data.flag = String(data.notification_seq)
-        Bot.makeLog(
+        logMilky(
           "info",
           `加群请求：${data.sub_type} ${data.comment}(${data.flag})`,
           `${data.self_id} <= ${data.group_id}, ${data.user_id}`,
@@ -826,7 +861,7 @@ export default class MilkyAdapter {
               )
       }
 
-      Bot.em(`${data.post_type}.${data.request_type}.${data.sub_type}`, data)
+      return emitEvent("request", data)
     }
 
     parseMsg(message) {
@@ -1042,7 +1077,7 @@ export default class MilkyAdapter {
         }
 
         if (segments.length) {
-          let uin = item.user_id || item.uin || (Bot.uin && Bot.uin[0]) || 80000000
+          let uin = item.user_id || item.uin || this.selfId || 80000000
           let user_id = Number(uin)
           if (isNaN(user_id) || user_id === 0) user_id = 80000000
 
@@ -1098,7 +1133,7 @@ export default class MilkyAdapter {
 
       if (!message.length) return res
 
-      const logMsg = Bot.String(msg).replace(/base64:\/\/([^"]+)/g, "base64://...")
+      const logMsg = (Bot.String ? Bot.String(msg) : JSON.stringify(msg)).replace(/base64:\/\/([^"]+)/g, "base64://...")
       const { targetName, logUin } = this.getTargetLogInfo(data, scene)
 
       const action = scene === "group" ? "send_group_message" : "send_private_message"
@@ -1158,7 +1193,7 @@ export default class MilkyAdapter {
 
       return {
         ...i,
-        sendMsg: msg => this.sendPrivateMsg(i, msg),
+        sendMsg: (msg, source) => this.sendPrivateMsg(i, withQuote(msg, source)),
         sendForwardMsg: msg => this.sendPrivateForwardMsg(i, msg),
         recallMsg: message_id => this.recallPrivateMsg(i, message_id),
         getInfo: () => this.getFriendInfo(i),
@@ -1184,7 +1219,7 @@ export default class MilkyAdapter {
 
       return {
         ...i,
-        sendMsg: msg => this.sendGroupMsg(i, msg),
+        sendMsg: (msg, source) => this.sendGroupMsg(i, withQuote(msg, source)),
         sendForwardMsg: msg => this.sendGroupForwardMsg(i, msg),
         recallMsg: message_id => this.recallGroupMsg(i, message_id),
         pickMember: user_id => this.pickMember(i, group_id, user_id),
@@ -1962,3 +1997,9 @@ export default class MilkyAdapter {
 }
 
 common.info('Lain-plugin', 'Milky适配器加载完成')
+
+
+function logMilky (level, message, id, ...args) {
+  if (Bot.makeLog) return Bot.makeLog(level, message, id, ...args)
+  return logger[level](`[Milky][${id}] ${message}`)
+}
